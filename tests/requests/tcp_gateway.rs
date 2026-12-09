@@ -4,9 +4,11 @@ use serial_test::serial;
 use telemetry_gateway::{
     app::App,
     data::protocol::{
-        AckStatus, Frame, FrameCodec, FramePayload, TelemetrySample, FLAG_CALIBRATED,
+        AckStatus, CommandOpcode, Frame, FrameCodec, FramePayload, TelemetrySample, TlvEntry,
+        TlvTelemetry, TlvValue, CH_CURRENT_A, CH_POWER_WATTS, CH_RELAY_0, CH_TEMPERATURE_C,
+        DEFAULT_COMMAND_PSK, FLAG_CALIBRATED,
     },
-    initializers::tcp_gateway::serve_tcp_listener,
+    initializers::tcp_gateway::{serve_tcp_listener, TcpDeviceRegistry},
     models::{
         alerts,
         devices::{self, RegisterDeviceParams},
@@ -169,4 +171,144 @@ async fn tcp_gateway_streams_fragmented_frames_and_persists_telemetry() {
         .unwrap();
     assert_eq!(updated_dev.status, "degraded");
     assert_eq!(updated_dev.last_sequence, 2);
+}
+
+#[tokio::test]
+#[serial]
+async fn tcp_gateway_accepts_v2_tlv_and_dispatches_signed_downlink_command() {
+    let boot = boot_test::<App>().await.unwrap();
+
+    let uid = 0x5566_7788u32;
+    let device = devices::Model::register(
+        &boot.app_context.db,
+        &RegisterDeviceParams {
+            hardware_uid: i64::from(uid),
+            name: "TGW2-Node".to_string(),
+            firmware_version: "2.0.0".to_string(),
+            max_temp_c: Some(75.0),
+            max_current_a: None,
+            max_vibration_g: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve_tcp_listener(
+        listener,
+        boot.app_context.clone(),
+        shutdown_rx,
+    ));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = FramedRead::new(read_half, FrameCodec);
+
+    // 1. Send 0x05 TlvTelemetry frame
+    let tlv = Frame::tlv_telemetry(
+        uid,
+        1,
+        1_733_590_000_000,
+        FLAG_CALIBRATED,
+        TlvTelemetry {
+            entries: vec![
+                TlvEntry {
+                    channel_id: CH_TEMPERATURE_C,
+                    value: TlvValue::F32(29.25),
+                },
+                TlvEntry {
+                    channel_id: CH_CURRENT_A,
+                    value: TlvValue::F32(2.1),
+                },
+                TlvEntry {
+                    channel_id: CH_RELAY_0,
+                    value: TlvValue::Bool(false),
+                },
+                TlvEntry {
+                    channel_id: CH_POWER_WATTS,
+                    value: TlvValue::U16(462),
+                },
+            ],
+        },
+    )
+    .encode_to_bytes()
+    .unwrap();
+    write_half.write_all(&tlv).await.unwrap();
+    write_half.flush().await.unwrap();
+
+    let ack = timeout(Duration::from_secs(5), reader.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ack.payload,
+        FramePayload::Ack {
+            acked_seq: 1,
+            status: AckStatus::Ok,
+        }
+    );
+
+    // 2. Dispatch signed SetRelay(0, 1) command via TcpDeviceRegistry
+    let registry = TcpDeviceRegistry::get_or_init(&boot.app_context);
+    let nonce = registry
+        .send_command(uid, CommandOpcode::SetRelay, 0, 1, DEFAULT_COMMAND_PSK)
+        .await
+        .expect("dispatch signed command");
+    assert_eq!(nonce, 1);
+
+    let cmd_frame = timeout(Duration::from_secs(5), reader.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match cmd_frame.payload {
+        FramePayload::Command(cmd) => {
+            assert_eq!(cmd.cmd_nonce, 1);
+            assert_eq!(cmd.opcode, CommandOpcode::SetRelay);
+            assert_eq!(cmd.target, 0);
+            assert_eq!(cmd.param_i32, 1);
+            assert!(cmd.verify_hmac(uid, DEFAULT_COMMAND_PSK));
+        }
+        other => panic!("expected Command frame, got {other:?}"),
+    }
+
+    // 3. Device sends ACK(Ok) back for cmd_nonce=1 and gateway handles cleanly
+    let cmd_ack = Frame::ack(uid, 1, AckStatus::Ok).encode_to_bytes().unwrap();
+    write_half.write_all(&cmd_ack).await.unwrap();
+    write_half.flush().await.unwrap();
+
+    // Send one more heartbeat to confirm connection remained clean (no spurious NACK)
+    let hb = Frame::heartbeat(uid, 2, 1_733_590_005_000, 120)
+        .encode_to_bytes()
+        .unwrap();
+    write_half.write_all(&hb).await.unwrap();
+    let hb_ack = timeout(Duration::from_secs(5), reader.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hb_ack.payload,
+        FramePayload::Ack {
+            acked_seq: 2,
+            status: AckStatus::Ok,
+        }
+    );
+
+    drop(write_half);
+    drop(reader);
+    let _ = shutdown_tx.send(true);
+    server_task.await.unwrap();
+
+    let latest = telemetry_readings::Model::latest_for_device(&boot.app_context.db, device.id)
+        .await
+        .unwrap()
+        .expect("TLV telemetry should persist to SQLite");
+    assert!((latest.temperature_c - 29.25).abs() < 0.01);
 }

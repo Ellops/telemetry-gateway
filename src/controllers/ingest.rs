@@ -64,7 +64,8 @@ pub async fn protocol_spec() -> Result<Response> {
                 offset: "3".to_string(),
                 size_bytes: 1,
                 name: "msg_type".to_string(),
-                encoding: "u8 (1=Telemetry, 2=Heartbeat, 3=Ack, 4=Nack)".to_string(),
+                encoding: "u8 (1=Telemetry, 2=Heartbeat, 3=Ack, 4=Nack, 5=TlvTelemetry, 6=Command, 7=OtaOffer, 8=OtaChunk, 9=OtaStatus)"
+                    .to_string(),
             },
             ProtocolFieldSpec {
                 offset: "4..8".to_string(),

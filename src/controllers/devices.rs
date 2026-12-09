@@ -1,7 +1,10 @@
 use axum::http::StatusCode;
 use loco_rs::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::{
+    data::protocol::{CommandOpcode, DEFAULT_COMMAND_PSK},
+    initializers::tcp_gateway::TcpDeviceRegistry,
     models::{
         alerts,
         devices::{self, RegisterDeviceParams, UpdateThresholdsParams},
@@ -12,6 +15,23 @@ use crate::{
         telemetry::{DeviceStatsResponse, TelemetryReadingResponse},
     },
 };
+
+#[derive(Debug, Deserialize)]
+pub struct DispatchCommandParams {
+    pub opcode: String,
+    #[serde(default)]
+    pub target: u8,
+    #[serde(default)]
+    pub value: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DispatchCommandResponse {
+    pub dispatched: bool,
+    pub device_uid: i64,
+    pub cmd_nonce: u32,
+    pub opcode: String,
+}
 
 #[debug_handler]
 pub async fn list(
@@ -118,6 +138,50 @@ pub async fn remove(
     format::render().status(StatusCode::NO_CONTENT).empty()
 }
 
+#[debug_handler]
+pub async fn dispatch_command(
+    _auth: auth::JWT,
+    Path(pid): Path<String>,
+    State(ctx): State<AppContext>,
+    Json(params): Json<DispatchCommandParams>,
+) -> Result<Response> {
+    let opcode = match params.opcode.to_ascii_lowercase().as_str() {
+        "set_relay" => CommandOpcode::SetRelay,
+        "set_pwm" => CommandOpcode::SetPwm,
+        "set_setpoint" => CommandOpcode::SetSetpoint,
+        "reboot" => CommandOpcode::Reboot,
+        "confirm_boot" => CommandOpcode::ConfirmBoot,
+        other => return bad_request(format!("unsupported command opcode: {other}")),
+    };
+
+    let device = devices::Model::find_by_pid(&ctx.db, &pid).await?;
+    let Ok(uid) = u32::try_from(device.hardware_uid) else {
+        return bad_request("device hardware_uid is out of u32 range");
+    };
+
+    let psk = std::env::var("TGW_COMMAND_PSK")
+        .map_or_else(|_| DEFAULT_COMMAND_PSK.to_vec(), String::into_bytes);
+
+    let registry = TcpDeviceRegistry::get_or_init(&ctx);
+    match registry
+        .send_command(uid, opcode, params.target, params.value, &psk)
+        .await
+    {
+        Ok(cmd_nonce) => format::json(DispatchCommandResponse {
+            dispatched: true,
+            device_uid: device.hardware_uid,
+            cmd_nonce,
+            opcode: params.opcode,
+        }),
+        Err(err) => format::render()
+            .status(StatusCode::CONFLICT)
+            .json(serde_json::json!({
+                "dispatched": false,
+                "error": err,
+            })),
+    }
+}
+
 pub fn routes() -> Routes {
     Routes::new()
         .prefix("/api/devices")
@@ -128,4 +192,5 @@ pub fn routes() -> Routes {
         .add("/{pid}/thresholds", patch(update_thresholds))
         .add("/{pid}/telemetry", get(telemetry))
         .add("/{pid}/stats", get(stats))
+        .add("/{pid}/commands", post(dispatch_command))
 }
