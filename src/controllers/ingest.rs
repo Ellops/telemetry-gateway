@@ -122,7 +122,8 @@ pub async fn ingest_frame(State(ctx): State<AppContext>, body: Bytes) -> Result<
     };
 
     let sequence = frame.sequence;
-    let outcome = handle_binary_frame(&ctx, frame).await?;
+    // Each HTTP request is its own session: a device that rebooted may restart at sequence 1.
+    let outcome = handle_binary_frame(&ctx, frame, true).await?;
     let ack_bytes = outcome
         .reply
         .encode_to_bytes()

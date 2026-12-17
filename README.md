@@ -32,9 +32,9 @@ All multi-byte fields are **big-endian (network byte order)**. `FrameCodec` auto
 | :--- | :--- | :--- | :--- | :--- |
 | `0..2` | 2 | `magic` | `[u8; 2]` (`"TG"`) | Frame synchronization preamble (`0x54, 0x47`) |
 | `2` | 1 | `version` | `u8` (`0x01`) | Protocol version (`PROTOCOL_VERSION = 1`) |
-| `3` | 1 | `msg_type` | `u8` | `0x01` Telemetry, `0x02` Heartbeat, `0x03` ACK, `0x04` NACK |
+| `3` | 1 | `msg_type` | `u8` | `0x01` Telemetry, `0x02` Heartbeat, `0x03` ACK, `0x04` NACK, `0x05` TLV Telemetry, `0x06` Command, `0x07` OTA Offer, `0x08` OTA Chunk, `0x09` OTA Status |
 | `4..8` | 4 | `device_uid` | `u32` | Unique 32-bit hardware identifier |
-| `8..12` | 4 | `sequence` | `u32` | Monotonic frame sequence number |
+| `8..12` | 4 | `sequence` | `u32` | Increasing frame sequence number; repeated or older values are ACKed but not stored, and `1` on a new connection marks a device restart |
 | `12..20` | 8 | `timestamp_ms` | `u64` | Device timestamp in milliseconds |
 | `20` | 1 | `flags` | `u8` bitmask | `0x01` Low Battery, `0x02` Hardware Fault, `0x04` Calibrated |
 | `21..23` | 2 | `payload_len` | `u16` | Payload byte length (`<= 1024`) |
@@ -65,6 +65,8 @@ All multi-byte fields are **big-endian (network byte order)**. `FrameCodec` auto
 - `GET /api/devices/{pid}/telemetry` — Paginated reading history for a device
 - `GET /api/devices/{pid}/stats` — Aggregated temperature, current, vibration, battery, and RSSI statistics
 - `DELETE /api/devices/{pid}` — Cascade delete device, readings, and alerts
+- `POST /api/devices/{pid}/ota` — Relay a signed OTA package (`tgw-ota-cli sign --out`, raw body, up to 4 MiB) to the connected device; `202` when the transfer starts, `409` if the device is offline
+- `GET /api/devices/{pid}/ota` — The device's latest reported OTA status (version, state, error code, bytes received)
 - `GET /api/alerts` — Paginated alert feed (`?open=true` for unacknowledged alerts)
 - `POST /api/alerts/{id}/ack` — Acknowledge an alert
 

@@ -114,7 +114,8 @@ impl Task for SimulateFleet {
                 .or_err("failed to encode simulated frame")?;
             let decoded =
                 Frame::decode_slice(&wire_bytes).or_err("failed to decode simulated frame")?;
-            let outcome = handle_binary_frame(ctx, decoded).await?;
+            // The simulator always sends last_sequence + 1, so it never needs a counter reset.
+            let outcome = handle_binary_frame(ctx, decoded, false).await?;
 
             let refreshed = devices::Model::find_by_id(&ctx.db, device.id).await?;
             let open_alerts = alerts::Model::count_open_for_device(&ctx.db, device.id).await?;

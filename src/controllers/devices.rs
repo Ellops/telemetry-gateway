@@ -3,8 +3,8 @@ use loco_rs::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    data::protocol::{CommandOpcode, DEFAULT_COMMAND_PSK},
-    initializers::tcp_gateway::TcpDeviceRegistry,
+    data::protocol::{CommandOpcode, DEFAULT_COMMAND_PSK, MAX_OTA_CHUNK_DATA},
+    initializers::tcp_gateway::{parse_ota_package, TcpDeviceRegistry},
     models::{
         alerts,
         devices::{self, RegisterDeviceParams, UpdateThresholdsParams},
@@ -182,6 +182,89 @@ pub async fn dispatch_command(
     }
 }
 
+/// Largest OTA package the gateway accepts: the biggest app slot a 4 MB ESP32-C3 can hold, plus headroom.
+const OTA_MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Relays a signed OTA package (written by `tgw-ota-cli package`) to a connected device.
+///
+/// The gateway never holds the signing key: it checks the package framing and size, then
+/// streams the offer and chunks in the background. The device verifies the Ed25519
+/// signature and SHA-256. Progress is at `GET /api/devices/{pid}/ota`.
+#[debug_handler]
+pub async fn push_ota(
+    _auth: auth::JWT,
+    Path(pid): Path<String>,
+    State(ctx): State<AppContext>,
+    body: bytes::Bytes,
+) -> Result<Response> {
+    let device = devices::Model::find_by_pid(&ctx.db, &pid).await?;
+    let Ok(uid) = u32::try_from(device.hardware_uid) else {
+        return bad_request("device hardware_uid is out of u32 range");
+    };
+    let (offer, image) = match parse_ota_package(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(err),
+    };
+
+    let registry = TcpDeviceRegistry::get_or_init(&ctx);
+    if !registry.is_online(uid).await {
+        return format::render()
+            .status(StatusCode::CONFLICT)
+            .json(serde_json::json!({
+                "started": false,
+                "error": format!("device 0x{uid:08x} is offline"),
+            }));
+    }
+
+    let chunks = image
+        .len()
+        .div_ceil(usize::from(offer.chunk_size).clamp(1, MAX_OTA_CHUNK_DATA));
+    let image = image.to_vec();
+    tokio::spawn(async move {
+        match registry.push_ota(uid, offer, &image).await {
+            Ok(sent) => tracing::info!(device_uid = uid, chunks = sent, "OTA image relayed"),
+            Err(err) => tracing::warn!(device_uid = uid, error = %err, "OTA relay failed"),
+        }
+    });
+
+    format::render()
+        .status(StatusCode::ACCEPTED)
+        .json(serde_json::json!({
+            "started": true,
+            "device_uid": device.hardware_uid,
+            "version_code": offer.version_code,
+            "image_size": offer.image_size,
+            "chunks": chunks,
+        }))
+}
+
+/// The latest OTA status the device reported since the last push (`null` if none yet).
+#[debug_handler]
+pub async fn ota_status(
+    _auth: auth::JWT,
+    Path(pid): Path<String>,
+    State(ctx): State<AppContext>,
+) -> Result<Response> {
+    let device = devices::Model::find_by_pid(&ctx.db, &pid).await?;
+    let Ok(uid) = u32::try_from(device.hardware_uid) else {
+        return bad_request("device hardware_uid is out of u32 range");
+    };
+    let registry = TcpDeviceRegistry::get_or_init(&ctx);
+    let status = registry.latest_ota_status(uid).await.map(|s| {
+        serde_json::json!({
+            "version_code": s.version_code,
+            "state": s.state,
+            "error_code": s.error_code,
+            "bytes_received": s.bytes_received,
+        })
+    });
+    format::json(serde_json::json!({
+        "device_uid": device.hardware_uid,
+        "online": registry.is_online(uid).await,
+        "status": status,
+    }))
+}
+
 pub fn routes() -> Routes {
     Routes::new()
         .prefix("/api/devices")
@@ -193,4 +276,9 @@ pub fn routes() -> Routes {
         .add("/{pid}/telemetry", get(telemetry))
         .add("/{pid}/stats", get(stats))
         .add("/{pid}/commands", post(dispatch_command))
+        .add(
+            "/{pid}/ota",
+            post(push_ota).layer(axum::extract::DefaultBodyLimit::max(OTA_MAX_PACKAGE_BYTES)),
+        )
+        .add("/{pid}/ota", get(ota_status))
 }

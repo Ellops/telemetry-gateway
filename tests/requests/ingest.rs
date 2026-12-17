@@ -116,3 +116,70 @@ async fn binary_ingest_validates_crc_persists_readings_and_triggers_alerts() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial]
+async fn duplicate_and_stale_sequences_are_acknowledged_but_not_stored() {
+    request::<App, _, _>(|request, ctx| async move {
+        let logged = prepare_data::init_user_login(&request, &ctx).await;
+        let (auth_name, auth_val) = prepare_data::auth_header(&logged.token);
+        let dev_res = request
+            .post("/api/devices")
+            .add_header(auth_name, auth_val)
+            .json(&serde_json::json!({
+                "hardware_uid": 0x4000_0002_i64,
+                "name": "Replay-Probe",
+                "firmware_version": "1.0.0",
+                "max_temp_c": 75.0
+            }))
+            .await;
+        assert_eq!(dev_res.status_code(), StatusCode::CREATED);
+
+        let frame = |seq: u32| {
+            Frame::telemetry(
+                0x4000_0002,
+                seq,
+                1_733_580_020_000 + u64::from(seq),
+                FLAG_CALIBRATED,
+                TelemetrySample {
+                    temperature_c: 40.0,
+                    current_a: 2.0,
+                    vibration_g: 0.2,
+                    battery_mv: 3700,
+                    rssi_dbm: -50,
+                },
+            )
+            .encode_to_bytes()
+            .unwrap()
+        };
+        let post = |seq: u32| {
+            let body = frame(seq);
+            let request = &request;
+            async move {
+                let res = request.post("/api/ingest/frame").bytes(body).await;
+                assert_eq!(res.status_code(), StatusCode::ACCEPTED, "seq {seq}");
+                let parsed: IngestFrameResponse = serde_json::from_str(&res.text()).unwrap();
+                assert!(parsed.accepted, "seq {seq} must be acknowledged");
+                parsed.reading_id
+            }
+        };
+
+        assert!(post(5).await.is_some(), "a new sequence is stored");
+        assert!(
+            post(5).await.is_none(),
+            "a duplicate is acknowledged but not stored"
+        );
+        assert!(
+            post(3).await.is_none(),
+            "a stale sequence is acknowledged but not stored"
+        );
+        assert!(post(6).await.is_some(), "the next sequence is stored");
+        // Each HTTP request is its own session, so sequence 1 counts as a device reboot.
+        assert!(post(1).await.is_some(), "a restart at 1 is stored");
+        assert!(
+            post(2).await.is_some(),
+            "the counter continues after the restart"
+        );
+    })
+    .await;
+}
