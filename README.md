@@ -64,11 +64,33 @@ All multi-byte fields are **big-endian (network byte order)**. `FrameCodec` auto
 - `PATCH /api/devices/{pid}/thresholds` — Update device name, firmware version, or alert thresholds
 - `GET /api/devices/{pid}/telemetry` — Paginated reading history for a device
 - `GET /api/devices/{pid}/stats` — Aggregated temperature, current, vibration, battery, and RSSI statistics
-- `DELETE /api/devices/{pid}` — Cascade delete device, readings, and alerts
+- `DELETE /api/devices/{pid}` — Cascade delete device, readings, alerts, and command key
+- `POST /api/devices/{pid}/commands` — Send an HMAC-SHA256-signed command (`set_relay`, `set_pwm`, `set_setpoint`, `reboot`, `confirm_boot`) to the connected device, signed with that device's own key (see [Downlink Command Keys](#downlink-command-keys)); `409` if the device has no key or is offline
+- `PUT /api/devices/{pid}/command-key` — Set or rotate the device's command key (`{"command_key": "<64 hex digits>"}`); `204`. Write-only: no endpoint returns a key, and the device detail shows only `command_key_set`
+- `DELETE /api/devices/{pid}/command-key` — Revoke the device's command key; `204`
 - `POST /api/devices/{pid}/ota` — Relay a signed OTA package (`tgw-ota-cli sign --out`, raw body, up to 4 MiB) to the connected device; `202` when the transfer starts, `409` if the device is offline
 - `GET /api/devices/{pid}/ota` — The device's latest reported OTA status (version, state, error code, bytes received)
 - `GET /api/alerts` — Paginated alert feed (`?open=true` for unacknowledged alerts)
 - `POST /api/alerts/{id}/ack` — Acknowledge an alert
+
+---
+
+## Downlink Command Keys
+
+Every node signs and checks commands with its **own random 32-byte key**, so a key read out of one board exposes that board, not the fleet. The provisioning tool generates the key, writes it to the node's `tgwcfg` flash record ([`telemetry-node-esp32`](https://github.com/Ellops/telemetry-node-esp32)), and gives the gateway the same key: one device at a time with `PUT /api/devices/{pid}/command-key`, or many at once with a key file:
+
+```bash
+cargo loco task keys:import file:keys.json
+```
+```json
+{"format": "tgw-command-keys", "version": 1,
+ "keys": [{"device_uid": "0x32000001", "command_key": "<64 hex digits>"}]}
+```
+The whole file is checked before anything is written. A malformed or weak key (all zeros, all `FF`, or the published development key), a duplicate, or a UID that isn't registered imports nothing. Delete the file once it's imported.
+
+**Dev mode.** A device with no key of its own gets commands signed with the published development key only when `settings.dev_mode` is `true` (as in `config/development.yaml`, for Wokwi and bench boards). In `production.yaml` it is `false`, and commands to such a device are refused with `409`. The dispatch response says which key signed (`"signed_with": "device"` or `"development"`).
+
+Keys are kept in their own `device_command_keys` table, apart from device rows, and never leave the gateway through the API or the logs. The gateway needs the key itself to sign, so it stores keys as plain hex. Treat the database file as a secret.
 
 ---
 
