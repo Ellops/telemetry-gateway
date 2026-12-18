@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use super::_entities::devices::{self, ActiveModel, Entity, Model};
-use super::_entities::{alerts, telemetry_readings};
+use super::_entities::{alerts, device_command_keys, telemetry_readings};
 
 pub type Devices = Entity;
 
@@ -199,7 +199,7 @@ impl Model {
         .await
     }
 
-    /// Deletes a device along with its child telemetry readings and alerts atomically.
+    /// Deletes a device along with its readings, alerts and command key atomically.
     ///
     /// # Errors
     /// Returns [`ModelError::EntityNotFound`] if the device does not exist.
@@ -220,6 +220,15 @@ impl Model {
             .filter(
                 model::query::condition()
                     .eq(telemetry_readings::Column::DeviceId, device.id)
+                    .build(),
+            )
+            .exec(&txn)
+            .await?;
+
+        device_command_keys::Entity::delete_many()
+            .filter(
+                model::query::condition()
+                    .eq(device_command_keys::Column::DeviceId, device.id)
                     .build(),
             )
             .exec(&txn)

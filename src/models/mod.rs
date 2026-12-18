@@ -4,6 +4,7 @@
 #[allow(unknown_lints, clippy::empty_enums)]
 pub mod _entities;
 pub mod alerts;
+pub mod device_command_keys;
 pub mod devices;
 pub mod telemetry_readings;
 pub mod users;
