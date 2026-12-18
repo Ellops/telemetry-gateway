@@ -114,6 +114,8 @@ auth:
 # Telemetry Gateway Settings
 settings:
   tcp_enabled: true
+  # Every device needs its own command key (see README).
+  dev_mode: false
   tcp_bind: '<%= get_env(name="TCP_BIND", default="0.0.0.0:9000") %>'
   max_temp_c: 75.0
   max_current_a: 15.0

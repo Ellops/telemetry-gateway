@@ -91,6 +91,7 @@ auth:
 # Telemetry Gateway Settings
 settings:
   tcp_enabled: false
+  dev_mode: false
   tcp_bind: '127.0.0.1:0'
   max_temp_c: 75.0
   max_current_a: 15.0

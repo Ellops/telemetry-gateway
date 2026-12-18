@@ -5,6 +5,10 @@ use serde::Deserialize;
 pub struct GatewaySettings {
     #[serde(default)]
     pub tcp_enabled: bool,
+    /// Lets devices without a command key of their own use the published development key.
+    /// Off unless a config turns it on; never turn it on in production.
+    #[serde(default)]
+    pub dev_mode: bool,
     #[serde(default = "default_tcp_bind")]
     pub tcp_bind: String,
     #[serde(default = "default_max_temp_c")]
@@ -41,6 +45,7 @@ impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
             tcp_enabled: false,
+            dev_mode: false,
             tcp_bind: default_tcp_bind(),
             max_temp_c: default_max_temp_c(),
             max_current_a: default_max_current_a(),
