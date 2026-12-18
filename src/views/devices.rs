@@ -39,6 +39,8 @@ impl From<&devices::Model> for DeviceResponse {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DeviceDetailResponse {
     pub device: DeviceResponse,
+    /// Whether the device has its own command key. The key itself is never returned.
+    pub command_key_set: bool,
     pub open_alerts: u64,
     pub latest_reading: Option<TelemetryReadingResponse>,
 }

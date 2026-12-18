@@ -3,6 +3,7 @@ use loco_rs::testing::prelude::*;
 use serial_test::serial;
 use telemetry_gateway::{
     app::App,
+    data::command_keys::CommandKey,
     data::protocol::{
         AckStatus, CommandOpcode, Frame, FrameCodec, FramePayload, TelemetrySample, TlvEntry,
         TlvTelemetry, TlvValue, CH_CURRENT_A, CH_POWER_WATTS, CH_RELAY_0, CH_TEMPERATURE_C,
@@ -10,7 +11,7 @@ use telemetry_gateway::{
     },
     initializers::tcp_gateway::{serve_tcp_listener, TcpDeviceRegistry},
     models::{
-        alerts,
+        alerts, device_command_keys,
         devices::{self, RegisterDeviceParams},
         telemetry_readings,
     },
@@ -311,4 +312,87 @@ async fn tcp_gateway_accepts_v2_tlv_and_dispatches_signed_downlink_command() {
         .unwrap()
         .expect("TLV telemetry should persist to SQLite");
     assert!((latest.temperature_c - 29.25).abs() < 0.01);
+}
+
+#[tokio::test]
+#[serial]
+async fn rest_dispatch_signs_with_the_device_key() {
+    request::<App, _, _>(|request, ctx| async move {
+        let logged = super::prepare_data::init_user_login(&request, &ctx).await;
+        let (auth_name, auth_val) = super::prepare_data::auth_header(&logged.token);
+
+        let uid = 0x6677_8899_u32;
+        let device = devices::Model::register(
+            &ctx.db,
+            &RegisterDeviceParams {
+                hardware_uid: i64::from(uid),
+                name: "Keyed-Node".to_string(),
+                firmware_version: "2.0.0".to_string(),
+                max_temp_c: None,
+                max_current_a: None,
+                max_vibration_g: None,
+            },
+        )
+        .await
+        .unwrap();
+        let key = CommandKey::from_hex(&"5a".repeat(32)).unwrap();
+        device_command_keys::Model::set_for_device(&ctx.db, device.id, &key)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_tcp_listener(listener, ctx.clone(), shutdown_rx));
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = FramedRead::new(read_half, FrameCodec);
+        let hb = Frame::heartbeat(uid, 1, 1_733_590_000_000, 5)
+            .encode_to_bytes()
+            .unwrap();
+        write_half.write_all(&hb).await.unwrap();
+        let ack = timeout(Duration::from_secs(5), reader.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ack.payload,
+            FramePayload::Ack { acked_seq: 1, .. }
+        ));
+
+        let res = request
+            .post(&format!("/api/devices/{}/commands", device.pid))
+            .add_header(auth_name, auth_val)
+            .json(&serde_json::json!({"opcode": "set_relay", "target": 0, "value": 1}))
+            .await;
+        assert_eq!(res.status_code(), 200, "{}", res.text());
+        let body: serde_json::Value = serde_json::from_str(&res.text()).unwrap();
+        assert_eq!(body["signed_with"], "device");
+
+        let cmd_frame = timeout(Duration::from_secs(5), reader.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match cmd_frame.payload {
+            FramePayload::Command(cmd) => {
+                assert!(cmd.verify_hmac(uid, key.as_bytes()));
+                assert!(
+                    !cmd.verify_hmac(uid, DEFAULT_COMMAND_PSK),
+                    "a keyed device must not get development-key commands"
+                );
+            }
+            other => panic!("expected Command frame, got {other:?}"),
+        }
+
+        drop(write_half);
+        drop(reader);
+        let _ = shutdown_tx.send(true);
+        server_task.await.unwrap();
+    })
+    .await;
 }

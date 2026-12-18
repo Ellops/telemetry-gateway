@@ -3,10 +3,14 @@ use loco_rs::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    data::protocol::{CommandOpcode, DEFAULT_COMMAND_PSK, MAX_OTA_CHUNK_DATA},
+    data::{
+        command_keys::{self, CommandKey, SigningKey},
+        protocol::{CommandOpcode, MAX_OTA_CHUNK_DATA},
+        settings::GatewaySettings,
+    },
     initializers::tcp_gateway::{parse_ota_package, TcpDeviceRegistry},
     models::{
-        alerts,
+        alerts, device_command_keys,
         devices::{self, RegisterDeviceParams, UpdateThresholdsParams},
         telemetry_readings,
     },
@@ -31,6 +35,14 @@ pub struct DispatchCommandResponse {
     pub device_uid: i64,
     pub cmd_nonce: u32,
     pub opcode: String,
+    /// `"device"` for the device's own key, `"development"` for the dev-mode fallback.
+    pub signed_with: &'static str,
+}
+
+#[derive(Deserialize)]
+pub struct SetCommandKeyParams {
+    /// 64 hex digits.
+    pub command_key: String,
 }
 
 #[debug_handler]
@@ -69,8 +81,11 @@ pub async fn show(
         .as_ref()
         .map(TelemetryReadingResponse::from);
 
+    let command_key_set = device_command_keys::Model::exists_for_device(&ctx.db, device.id).await?;
+
     format::json(DeviceDetailResponse {
         device: DeviceResponse::from(&device),
+        command_key_set,
         open_alerts,
         latest_reading,
     })
@@ -138,6 +153,39 @@ pub async fn remove(
     format::render().status(StatusCode::NO_CONTENT).empty()
 }
 
+/// Sets or rotates the device's command key. Write-only: no endpoint returns a key.
+#[debug_handler]
+pub async fn set_command_key(
+    _auth: auth::JWT,
+    Path(pid): Path<String>,
+    State(ctx): State<AppContext>,
+    Json(params): Json<SetCommandKeyParams>,
+) -> Result<Response> {
+    let key = match CommandKey::from_hex(&params.command_key) {
+        Ok(key) => key,
+        Err(err) => return bad_request(err.to_string()),
+    };
+    let device = devices::Model::find_by_pid(&ctx.db, &pid).await?;
+    device_command_keys::Model::set_for_device(&ctx.db, device.id, &key).await?;
+    tracing::info!(device_uid = device.hardware_uid, "command key set");
+    format::render().status(StatusCode::NO_CONTENT).empty()
+}
+
+/// Revokes the device's command key: its commands are refused until a new key is set (or
+/// signed with the development key while the gateway runs in dev mode).
+#[debug_handler]
+pub async fn remove_command_key(
+    _auth: auth::JWT,
+    Path(pid): Path<String>,
+    State(ctx): State<AppContext>,
+) -> Result<Response> {
+    let device = devices::Model::find_by_pid(&ctx.db, &pid).await?;
+    if device_command_keys::Model::remove_for_device(&ctx.db, device.id).await? {
+        tracing::info!(device_uid = device.hardware_uid, "command key revoked");
+    }
+    format::render().status(StatusCode::NO_CONTENT).empty()
+}
+
 #[debug_handler]
 pub async fn dispatch_command(
     _auth: auth::JWT,
@@ -159,12 +207,33 @@ pub async fn dispatch_command(
         return bad_request("device hardware_uid is out of u32 range");
     };
 
-    let psk = std::env::var("TGW_COMMAND_PSK")
-        .map_or_else(|_| DEFAULT_COMMAND_PSK.to_vec(), String::into_bytes);
+    let dev_mode = GatewaySettings::from_context(&ctx)?.dev_mode;
+    let device_key = device_command_keys::Model::find_for_device(&ctx.db, device.id).await?;
+    let key = match command_keys::signing_key(device_key, dev_mode) {
+        Ok(key) => key,
+        Err(err) => {
+            return format::render()
+                .status(StatusCode::CONFLICT)
+                .json(serde_json::json!({
+                    "dispatched": false,
+                    "error": err.to_string(),
+                }))
+        }
+    };
+    let signed_with = match key {
+        SigningKey::Device(_) => "device",
+        SigningKey::Development => {
+            tracing::warn!(
+                device_uid = uid,
+                "signing a command with the development key (dev mode)"
+            );
+            "development"
+        }
+    };
 
     let registry = TcpDeviceRegistry::get_or_init(&ctx);
     match registry
-        .send_command(uid, opcode, params.target, params.value, &psk)
+        .send_command(uid, opcode, params.target, params.value, key.as_bytes())
         .await
     {
         Ok(cmd_nonce) => format::json(DispatchCommandResponse {
@@ -172,6 +241,7 @@ pub async fn dispatch_command(
             device_uid: device.hardware_uid,
             cmd_nonce,
             opcode: params.opcode,
+            signed_with,
         }),
         Err(err) => format::render()
             .status(StatusCode::CONFLICT)
@@ -276,6 +346,8 @@ pub fn routes() -> Routes {
         .add("/{pid}/telemetry", get(telemetry))
         .add("/{pid}/stats", get(stats))
         .add("/{pid}/commands", post(dispatch_command))
+        .add("/{pid}/command-key", put(set_command_key))
+        .add("/{pid}/command-key", delete(remove_command_key))
         .add(
             "/{pid}/ota",
             post(push_ota).layer(axum::extract::DefaultBodyLimit::max(OTA_MAX_PACKAGE_BYTES)),

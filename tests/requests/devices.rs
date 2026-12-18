@@ -97,3 +97,99 @@ async fn requires_jwt_and_supports_device_crud() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial]
+async fn command_keys_are_write_only_and_gate_dispatch() {
+    request::<App, _, _>(|request, ctx| async move {
+        let logged = prepare_data::init_user_login(&request, &ctx).await;
+        let (auth_name, auth_val) = prepare_data::auth_header(&logged.token);
+
+        let created = request
+            .post("/api/devices")
+            .add_header(auth_name.clone(), auth_val.clone())
+            .json(&serde_json::json!({
+                "hardware_uid": 0x3200_2001_i64,
+                "name": "ESP32-Keyed",
+                "firmware_version": "1.0.0"
+            }))
+            .await;
+        assert_eq!(created.status_code(), StatusCode::CREATED);
+        let dev: DeviceResponse = serde_json::from_str(&created.text()).unwrap();
+        let key_url = format!("/api/devices/{}/command-key", dev.pid);
+        let command = serde_json::json!({"opcode": "set_relay", "target": 0, "value": 1});
+
+        // No key and no dev mode (test config): the command is refused before anything is sent.
+        let refused = request
+            .post(&format!("/api/devices/{}/commands", dev.pid))
+            .add_header(auth_name.clone(), auth_val.clone())
+            .json(&command)
+            .await;
+        assert_eq!(refused.status_code(), StatusCode::CONFLICT);
+        assert!(
+            refused.text().contains("no command key"),
+            "{}",
+            refused.text()
+        );
+
+        let key_hex = "c0ffee".repeat(10) + "abcd";
+        let unauth = request
+            .put(&key_url)
+            .json(&serde_json::json!({ "command_key": key_hex }))
+            .await;
+        assert_eq!(unauth.status_code(), StatusCode::UNAUTHORIZED);
+
+        let dev_key_hex: String = b"tgw2-dev-psk-change-in-prod-0001"
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        for bad in ["abc", &"zz".repeat(32), &"0".repeat(64), &dev_key_hex] {
+            let res = request
+                .put(&key_url)
+                .add_header(auth_name.clone(), auth_val.clone())
+                .json(&serde_json::json!({ "command_key": bad }))
+                .await;
+            assert_eq!(res.status_code(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        let set = request
+            .put(&key_url)
+            .add_header(auth_name.clone(), auth_val.clone())
+            .json(&serde_json::json!({ "command_key": key_hex }))
+            .await;
+        assert_eq!(set.status_code(), StatusCode::NO_CONTENT);
+
+        let show = request
+            .get(&format!("/api/devices/{}", dev.pid))
+            .add_header(auth_name.clone(), auth_val.clone())
+            .await;
+        let detail: DeviceDetailResponse = serde_json::from_str(&show.text()).unwrap();
+        assert!(detail.command_key_set);
+        assert!(
+            !show.text().contains("c0ffee"),
+            "the key must never be returned"
+        );
+
+        // With a key the command gets past signing and fails only because the node is offline.
+        let offline = request
+            .post(&format!("/api/devices/{}/commands", dev.pid))
+            .add_header(auth_name.clone(), auth_val.clone())
+            .json(&command)
+            .await;
+        assert_eq!(offline.status_code(), StatusCode::CONFLICT);
+        assert!(offline.text().contains("offline"), "{}", offline.text());
+
+        let removed = request
+            .delete(&key_url)
+            .add_header(auth_name.clone(), auth_val.clone())
+            .await;
+        assert_eq!(removed.status_code(), StatusCode::NO_CONTENT);
+        let show = request
+            .get(&format!("/api/devices/{}", dev.pid))
+            .add_header(auth_name, auth_val)
+            .await;
+        let detail: DeviceDetailResponse = serde_json::from_str(&show.text()).unwrap();
+        assert!(!detail.command_key_set);
+    })
+    .await;
+}
