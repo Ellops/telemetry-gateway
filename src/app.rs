@@ -75,6 +75,7 @@ impl Hooks for App {
     #[allow(unused_variables)]
     fn register_tasks(tasks: &mut Tasks) {
         tasks.register(tasks::simulate_fleet::SimulateFleet);
+        tasks.register(tasks::import_command_keys::ImportCommandKeys);
         // tasks-inject (do not remove)
         tasks.register(tasks::user_create::UserCreate);
         tasks.register(tasks::user_delete::UserDelete);
