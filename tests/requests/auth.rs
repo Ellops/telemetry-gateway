@@ -64,6 +64,31 @@ async fn can_register() {
     .await;
 }
 
+/// The name goes into the welcome email, so whoever registers would decide its length.
+#[tokio::test]
+#[serial]
+async fn cannot_register_with_a_very_long_name() {
+    request::<App, _, _>(|request, ctx| async move {
+        for (name, email, accepted) in [
+            ("n".repeat(100), "long@loco.com", true),
+            ("n".repeat(101), "too-long@loco.com", false),
+            (format!("ab{}", "\n".repeat(1000)), "lines@loco.com", false),
+        ] {
+            let payload = serde_json::json!({
+                "name": name,
+                "email": email,
+                "password": "12341234"
+            });
+            request.post("/api/auth/register").json(&payload).await;
+            let saved = users::Model::find_by_email(&ctx.db, email).await;
+            assert_eq!(saved.is_ok(), accepted, "{email}");
+        }
+        let deliveries = ctx.mailer.unwrap().deliveries();
+        assert_eq!(deliveries.count, 1, "only the accepted name gets an email");
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial]
 async fn can_login_with_verify_valid_password() {

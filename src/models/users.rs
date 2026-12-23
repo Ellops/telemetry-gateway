@@ -26,7 +26,7 @@ pub struct RegisterParams {
 
 #[derive(Debug, Validate, Deserialize)]
 pub struct Validator {
-    #[validate(length(min = 2, message = "Name must be at least 2 characters long."))]
+    #[validate(length(min = 2, max = 100, message = "Name must have 2 to 100 characters."))]
     pub name: String,
     #[validate(email(message = "invalid email"))]
     pub email: String,
